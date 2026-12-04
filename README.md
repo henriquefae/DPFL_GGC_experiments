@@ -1,87 +1,71 @@
-# DPFL / GGC reward experiments
+# MNIST 3/8: BGGC, GGC, and DPFL
 
-Open **[DPFL_GGC_experiments.ipynb](DPFL_GGC_experiments.ipynb)** and run its cells from top to bottom. Scientific tools live in `ggc_experiments/`; the notebook contains the experimental layout, explanations, plots, and exported results.
+Open [DPFL_GGC_experiments.ipynb](DPFL_GGC_experiments.ipynb), restart its Python kernel after this replacement, and run all cells. The previous regression and validation-sampling experiments have been removed.
 
-## Setup and execution
+## Data, neural network, and losses
 
-Use Python 3.10 or later. From this folder, install dependencies if needed:
+- Use only the existing `data/MNIST/raw` files. Loading sets `download=False`.
+- Keep digits 3 and 8, remapped to 0 and 1; pixels are scaled to [0,1].
+- Split MNIST's TRAIN images into globally disjoint client training and validation sets. The TEST split does not enter selection or OPT.
+- Client 0 is balanced. Other clients' digit-8 proportions range from 15% to 85%, with the same prior in their training and validation sets.
+- Use the course notebook's SmallCNN: two convolution/pooling blocks (8 and 16 channels), a 32-unit hidden layer, and two output logits. There are 26,434 parameters, no batch normalization, and no dropout.
+- **LocalOpt:** SGD with momentum 0.9 on cross-entropy, a differentiable training surrogate.
+- **All selection and plotted rewards:** negative 0-1 validation loss, computed by counting incorrect argmax predictions on the complete fixed validation set. Reward equals accuracy minus one; 0 is best. Cross-entropy is never used to score collaborator subsets.
+
+## Initialization and BGGC
+
+All clients receive the **same initial CNN parameters**. Each runs exactly one initialization LocalOpt call, containing five epochs by default. This common initialization makes parameter averaging meaningful.
+
+BGGC then constructs each fixed candidate neighborhood from the initialized models. Default `B_C=3` counts external peers, excluding self. Its two passes actually receive model vectors in batches and maintain running sums: first sum all candidates, then receive models again in the seeded decision order. At most three peer vectors occur in a logical batch; the selected neighborhood also has at most three peers.
+
+The notebook reports selected peers and batch counters. These simulate communication: the single Python process still stores the simulated clients' individual states. This is not a distributed deployment or a claim that the process globally stores only B_C vectors.
+
+## Experiment 1: frozen weights
+
+After initialization and BGGC, run a separate frozen GGC study without further LocalOpt or aggregation updates. It considers **all other initialized clients**, with the same B_C external-peer cap, rather than restricting GGC to BGGC's own previous output. Every call uses the same parameters and validation data. Plot average reward through call t against brute-force OPT.
+
+OPT includes the empty external set and searches exactly the same full peer pool under the same cap. With nine peers and B_C=3, 130 subsets are feasible. GGC's upper-set queries also need rewards of larger, infeasible sets, so all 512 rewards are cached once. Repeated calls change only shuffle/coin randomness. DPFL's smaller-neighborhood OPT is a different comparator, always labelled and evaluated within its own feasible pool.
+
+The average estimates GGC's expected reward and need not approach OPT. Coincident curves can mean GGC already achieves OPT on every call of this snapshot. The 0-1 objective has ties; no different outcome is forced.
+
+## Experiment 2: DPFL
+
+Start separately from the same initialized models and the same BGGC neighborhoods. Each round finishes LocalOpt for all clients, freezes all resulting parameters, selects collaborators, and commits all selected aggregates simultaneously. BGGC is not rerun. Exact OPT is diagnostic only and never controls training.
+
+The notebook contains the three requested plots:
+
+1. Same-round OPT reward and GGC reward for the chosen client.
+2. Current GGC reward and its average from round 1 through t.
+3. Count of visited decisions with raw, unclipped `a+b < 0` inside each round's GGC call.
+
+The count uses tolerance `1e-12` to exclude floating-point roundoff. Rewards change in increments of one validation error, much larger than this tolerance. A negative raw sum witnesses a violation; no encountered witnesses does not prove submodularity.
+
+## Files and defaults
+
+| File | Purpose |
+| --- | --- |
+| `tools.py` | MNIST partitions, CNN, LocalOpt, 0-1 reward, parameter averaging |
+| `selection.py` | GGC, two-pass BGGC, cached GGC, brute-force OPT |
+| `experiments.py` | Initialization and the two experiment protocols |
+| `DPFL_GGC_experiments.ipynb` | Configuration, explanations, four simple plots |
+| `results/` | Four PNG figures and three CSV tables |
+
+Defaults: 10 clients, 320 training and 160 validation images per client, five initialization epochs, one local epoch per DPFL round, 20 DPFL rounds, 500 frozen GGC calls, batch size 64, learning rate 0.05, and CPU execution with two PyTorch threads. All model averages have equal client weights because training-set sizes are equal. Self is always included exactly once. Change the configuration cell to adjust these choices.
+
+Increasing B_C enlarges the DPFL candidate pool and its exact search: at most 2^B_C subsets per selected client/round. Its GGC processes every candidate in the fixed neighborhood. The separate frozen study uses the full peer pool with an active cap and caches 2^(N_CLIENTS-1) rewards. BGGC and GGC count the budget in external peers consistently.
+
+## Run
+
+From this folder, use your existing PyTorch environment or install the dependencies if needed:
 
 ```powershell
 python -m pip install -r requirements.txt
-```
-
-Select that Python environment as the notebook kernel. You can also execute the complete notebook without opening a notebook editor:
-
-```powershell
 python run_experiments.py
+python -m unittest discover -s tests -v
 ```
 
-This executes the cells in-process using IPython, saves rich outputs into the notebook, and writes figures, CSV tables, and configuration metadata into `results/`. It does not need a separate kernel process or local network sockets. For conventional execution in a separate Jupyter kernel, use `python run_experiments.py --kernel`. A faster smoke run uses fewer restarts, rounds, and seeds:
+The runner executes notebook cells in-process using IPython, saves embedded plots, and avoids separate-kernel socket startup issues in some Windows environments. You can also use your normal notebook editor. Data is never downloaded.
 
-```powershell
-python run_experiments.py --quick --output quick_run.ipynb
-```
+The implementation follows the selection mechanism with the documented external-peer convention; it is not a reproduction of the paper's reported numerical results. DPFL cites RGL's selected-set Corollary 2, without claiming GGC inherits RGL's convergence or regret rate. Here OPT and all plotted rewards concern validation classification error, not a poisoning-robustness guarantee.
 
-Use `--quick --output quick_run.ipynb` to preserve the full notebook's executed outputs. Quick runs write their exports into `results/quick/`. Full runs use `results/full/`.
-
-## Default experiment
-
-- Seven clients; two-feature linear regression without an intercept.
-- Per client: 200 training, 500 validation, and 500 test examples, drawn independently.
-- Features are standard Gaussian. Labels are `x @ theta_i + noise`, with noise standard deviation 0.1.
-- The focus client has parameter `[1, 1]`; peer parameters are spread around it by a heterogeneity parameter `h`.
-- Equal aggregation weights. Self is always included exactly once.
-- Shared zero initialization and five warm-up gradient steps.
-- LocalOpt uses five full-batch gradient steps with learning rate 0.05.
-- Forty DPFL rounds, 500 frozen GGC restarts, five independent data seeds.
-- Each fixed candidate neighborhood contains the other six clients. The default external-peer budget is six.
-
-Reward is **negative validation half-MSE**, evaluated on averaged model parameters. All 64 subset rewards are cached for each frozen snapshot. Brute-force OPT includes the empty external set and uses the same candidate pool, budget, model snapshot, and validation objective as GGC. Exact reward ties in OPT are resolved by fewer peers, then mask order.
-
-## Experiments included
-
-1. **Known counterexample:** reproduce the fixed models `0, +1, -1`, the four rewards, and negative raw-gain sum.
-2. **Frozen restarts:** individual reward, cumulative average, OPT, best-so-far reward, average gap, and witnessed violations. Models never change between calls. A separately labelled hand-constructed stress snapshot contrasts with the unmodified warm-up snapshot; it never enters DPFL training.
-3. **Validation-distribution sweep:** change only the focus client's validation target, preserving all model parameters, features, and residual noise.
-4. **Inter-client heterogeneity sweep:** change peer task parameters, rebuild warm-up models, and freeze a separate snapshot per condition. The focus task, feature draws, and noise draws remain paired across conditions.
-5. **Synchronous DPFL:** LocalOpt for all clients, freeze all models, compute diagnostics and GGC, then commit all aggregates simultaneously.
-6. **Independent seed replications** and an optional active-budget comparison.
-
-## Interpretation
-
-- Repeated frozen GGC calls estimate its expected reward. They do not learn toward OPT. Best-of-restarts is a separately labelled selection procedure.
-- No LocalOpt calls alone does not ensure fixed weights: the frozen experiment also suppresses aggregation updates.
-- During training, reward tables and OPT change. The same-round gap `OPT reward - GGC reward` measures selection quality. Collaboration gain is `GGC reward - local-only reward` on that same snapshot. A rising historical reward average alone does not establish improved selection.
-- The violation count is based on **raw** gains, before clipping, with absolute tolerance `1e-10`. Count per call, fraction of visited decisions, and summed violation magnitude are distinct quantities.
-- A negative raw sum witnesses a diminishing-returns violation. A GGC path with no witnesses does not prove submodularity. The global audit checks all 240 adjacent-context inequalities for six peers, independently of the chosen budget.
-- Sweeps show variation across independent data seeds. Plot bands/error bars are one sample standard deviation across seed-level results, not confidence intervals and not independent GGC calls treated as independent datasets.
-- Increasing label-noise variance alone adds a constant to population squared loss. The validation sweep therefore shifts the mean target rather than only adding noise. No monotonic relation between heterogeneity and violations is assumed.
-- Test data never enters GGC, OPT, warm-up, or LocalOpt. Test reward is recorded only as a held-out diagnostic; do not use it to tune selection or stopping.
-- A budget smaller than six with all six candidates is an **active-cap mechanism variant**. The default avoids that confound. Users can instead supply fixed smaller neighborhoods to `simulate_dpfl` to match a bounded-neighborhood setup.
-
-This is a reduced mechanism study, not a numerical reproduction of the paper. It fixes neighborhoods directly and does not implement initial BGGC graph construction, attacks, or neural-network training. DPFL cites RGL's selected-set Corollary 2; it does not claim GGC reaches RGL's convergence or cumulative regret rate. The notebook does not interpret negative reward ratios as approximation guarantees.
-
-## Python modules
-
-| File | Responsibility |
-| --- | --- |
-| `ggc_experiments/data.py` | Paired synthetic data, immutable splits, local optimization, warm-up, validation shifts |
-| `ggc_experiments/objective.py` | Frozen weighted aggregation, reward tables, exact OPT, complete submodularity audit |
-| `ggc_experiments/selection.py` | Seeded GGC and raw per-decision traces |
-| `ggc_experiments/experiments.py` | Frozen restarts, both sweeps, synchronous DPFL |
-| `ggc_experiments/plots.py` | Reusable figures; the notebook controls display and saving |
-| `run_experiments.py` | Execute and save the notebook |
-
-To inspect a particular decision, examine `FrozenExperiment.example_result.decisions`. Subset masks index positions in `RewardTable.candidates`; use `table.peers(mask)` to recover global client IDs.
-
-## Verification
-
-From the workspace root:
-
-```powershell
-python -m unittest discover -s DPFL_GGC_experiments/tests -v
-```
-
-The tests compare cached rewards against an independent direct prediction/MSE calculation, verify the analytical counterexample, enforce budgets and snapshot isolation, and check synchronous updates and diagnostic-only OPT.
-
-References: [DPFL paper](../Research%20project/DPFL.pdf), [RGL paper](../Research%20project/RGL%20algo%20-%20GGC.pdf), and the [theoretical exploration](../Research%20project/person2.md).
+Model reference: [course MNIST notebook](../../Lectures/L4/federated_poisoning_activity_mnist.ipynb). Algorithm reference: [DPFL paper](../DPFL.pdf), Sections 3.2-3.3 and Appendices B-D.
